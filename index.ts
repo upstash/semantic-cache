@@ -1,1 +1,1 @@
-export { SemanticCache } from "./src/semantic-cache";
+export { SemanticCache, type CacheWithScoreResult } from "./src/semantic-cache";

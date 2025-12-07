@@ -1,12 +1,19 @@
 import type { Index } from "@upstash/vector";
 
+const DEFAULT_MIN_PROXIMITY = 0.9;
+
+export type CacheWithScoreResult = {
+  value: string;
+  score: number;
+};
+
 type SemanticCacheConfig = {
   /**
    * A value between 0 and 1. If you set is to 1.0 then it acts like a hash map which means only exact lexical matches will be returned.
    * If you set it to 0.0 then it acts like a full text search query which means a value with the best proximity score (closest value) will be returned.
    * @default 0.9
    */
-  minProximity: number;
+  minProximity?: number;
   /**
    * Upstash serverless vector client
    */
@@ -24,7 +31,8 @@ export class SemanticCache {
   private namespace?: string;
 
   constructor(config: SemanticCacheConfig) {
-    this.minProximity = config.minProximity;
+    const proximity = config.minProximity ?? DEFAULT_MIN_PROXIMITY;
+    this.minProximity = Math.max(0, Math.min(1, proximity));
 
     if (config.namespace) {
       this.index = config.index.namespace(config.namespace) as unknown as Index;
@@ -50,6 +58,23 @@ export class SemanticCache {
     }
   }
 
+  async getWithScore(key: string): Promise<CacheWithScoreResult | undefined>;
+  async getWithScore(keys: string[]): Promise<(CacheWithScoreResult | undefined)[]>;
+
+  async getWithScore(
+    keyOrKeys: string | string[]
+  ): Promise<CacheWithScoreResult | undefined | (CacheWithScoreResult | undefined)[]> {
+    if (typeof keyOrKeys === "string") {
+      const result = await this.queryKeyWithScore(keyOrKeys);
+      return result;
+    }
+
+    if (Array.isArray(keyOrKeys)) {
+      const results = await Promise.all(keyOrKeys.map((key) => this.queryKeyWithScore(key)));
+      return results;
+    }
+  }
+
   private async queryKey(key: string): Promise<string | undefined> {
     const result = await this.index.query({
       data: key,
@@ -59,6 +84,22 @@ export class SemanticCache {
     });
     if (result.length > 0 && result[0].score > this.minProximity) {
       return result[0]?.metadata?.value as string;
+    }
+    return;
+  }
+
+  private async queryKeyWithScore(key: string): Promise<CacheWithScoreResult | undefined> {
+    const result = await this.index.query({
+      data: key,
+      topK: 1,
+      includeVectors: false,
+      includeMetadata: true,
+    });
+    if (result.length > 0 && result[0].score > this.minProximity) {
+      return {
+        value: result[0]?.metadata?.value as string,
+        score: result[0].score,
+      };
     }
     return;
   }
@@ -81,10 +122,68 @@ export class SemanticCache {
         data: key,
         metadata: { value: valueOrValues[index] },
       }));
-      for (const upsert of upserts) {
-        await this.index.upsert(upsert);
-      }
+      await this.index.upsert(upserts);
     }
+  }
+
+  async getOrSet(key: string, computeFunction: () => Promise<string> | string): Promise<string>;
+  async getOrSet(
+    keys: string[],
+    computeFunctions: (() => Promise<string> | string)[]
+  ): Promise<string[]>;
+
+  async getOrSet(
+    keyOrKeys: string | string[],
+    computeFunctionOrFunctions?:
+      | (() => Promise<string> | string)
+      | (() => Promise<string> | string)[]
+  ): Promise<string | string[]> {
+    if (typeof keyOrKeys === "string" && typeof computeFunctionOrFunctions === "function") {
+      const cached = await this.get(keyOrKeys);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const computed = await computeFunctionOrFunctions();
+      await this.set(keyOrKeys, computed);
+      return computed;
+    }
+
+    if (Array.isArray(keyOrKeys) && Array.isArray(computeFunctionOrFunctions)) {
+      const cached = await this.get(keyOrKeys);
+      const results: string[] = [];
+
+      const toCompute: {
+        index: number;
+        key: string;
+        fn: () => Promise<string> | string;
+      }[] = [];
+
+      for (const [index, value] of cached.entries()) {
+        if (value === undefined) {
+          toCompute.push({ index, key: keyOrKeys[index], fn: computeFunctionOrFunctions[index] });
+        } else {
+          results[index] = value;
+        }
+      }
+
+      if (toCompute.length > 0) {
+        const computed = await Promise.all(toCompute.map((item) => item.fn()));
+        const keysToSet: string[] = [];
+        const valuesToSet: string[] = [];
+
+        for (const [itemIndex, item] of toCompute.entries()) {
+          results[item.index] = computed[itemIndex];
+          keysToSet.push(item.key);
+          valuesToSet.push(computed[itemIndex]);
+        }
+
+        await this.set(keysToSet, valuesToSet);
+      }
+
+      return results;
+    }
+
+    throw new Error("Invalid arguments for getOrSet");
   }
 
   async delete(key: string): Promise<number> {
