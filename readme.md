@@ -18,6 +18,8 @@ Semantic Cache allows you to:
 - **Complex query support**: Understands long and nested user queries
 - **Easy integration**: Simple API for usage in Node.js applications
 - **Customizable**: Set a custom proximity threshold to filter out less relevant results
+- **Score visibility**: Retrieve similarity scores to tune thresholds and debug cache behavior
+- **Cache-or-compute pattern**: Automatically compute and cache expensive operations on misses
 
 ## Getting Started
 
@@ -58,8 +60,8 @@ import { Index } from "@upstash/vector";
 // 👇 your vector database
 const index = new Index();
 
-// 👇 your semantic cache
-const semanticCache = new SemanticCache({ index, minProximity: 0.95 });
+// 👇 your semantic cache (minProximity is optional, defaults to 0.9)
+const semanticCache = new SemanticCache({ index });
 
 async function runDemo() {
   await semanticCache.set("Capital of Turkey", "Ankara");
@@ -79,7 +81,9 @@ runDemo();
 
 ### The `minProximity` Parameter
 
-The `minProximity` parameter ranges from `0` to `1`. It lets you define the minimum relevance score to determine a cache hit. The higher this number, the more similar your user input must be to the cached content to be a hit. In practice, a score of 0.95 indicates a very high similarity, while a score of 0.75 already indicates a low similarity. For example, a value of 1.00, the highest possible, would only accept an _exact_ match of your user query and cache content as a cache hit.
+The `minProximity` parameter ranges from `0` to `1` and is **optional** (defaults to `0.9`). It lets you define the minimum relevance score to determine a cache hit. The higher this number, the more similar your user input must be to the cached content to be a hit. In practice, a score of 0.95 indicates a very high similarity, while a score of 0.75 already indicates a low similarity. For example, a value of 1.00, the highest possible, would only accept an _exact_ match of your user query and cache content as a cache hit.
+
+Values outside the range are automatically clamped to valid bounds (e.g., `-0.5` becomes `0`, `1.5` becomes `1`).
 
 ### Namespace Support
 
@@ -161,6 +165,121 @@ const result = await semanticCache.get("what should i drink when it's hot outsid
 // 👇 outputs "H2O"
 const result = await semanticCache.get("tell me water's chemical formula");
 ```
+
+### Getting Similarity Scores with `getWithScore`
+
+Use `getWithScore()` to retrieve both the cached value and its similarity score. This is useful for debugging, tuning your `minProximity` threshold, or comparing embedding models.
+
+```typescript
+import { SemanticCache, type CacheWithScoreResult } from "@upstash/semantic-cache";
+
+await semanticCache.set("Capital of France", "Paris");
+await delay(1000);
+
+const result = await semanticCache.getWithScore("What's the capital of France?");
+console.log(result);
+// 👇 outputs: { value: "Paris", score: 0.96 }
+
+if (result && result.score > 0.95) {
+  console.log(`High confidence match: ${result.value}`);
+}
+```
+
+**Bulk retrieval with scores:**
+
+```typescript
+const results = await semanticCache.getWithScore(["capital of Spain", "capital of Italy"]);
+
+for (const result of results) {
+  if (result) {
+    console.log(`${result.value} (confidence: ${result.score})`);
+  }
+}
+```
+
+### Cache-or-Compute with `getOrSet`
+
+Use `getOrSet()` to automatically compute and cache values on cache misses. This pattern is ideal for expensive operations like LLM calls.
+
+```typescript
+async function getCapital(country: string) {
+  return await semanticCache.getOrSet(`capital of ${country}`, async () => {
+    // This only runs on cache miss
+    const response = await fetch(`https://api.example.com/capital?country=${country}`);
+    return await response.text();
+  });
+}
+
+// First call: computes and caches
+const result1 = await getCapital("Japan"); // 👉 Calls API, returns "Tokyo"
+await delay(1000);
+
+// Second call: returns cached value
+const result2 = await getCapital("Japan"); // 👉 Returns cached "Tokyo", no API call
+```
+
+**Bulk cache-or-compute:**
+
+```typescript
+const countries = ["Germany", "Italy", "Spain"];
+const capitals = await semanticCache.getOrSet(
+  countries.map((c) => `capital of ${c}`),
+  countries.map((c) => async () => {
+    // Only called for cache misses
+    return await fetchCapitalFromAPI(c);
+  })
+);
+
+console.log(capitals); // 👇 ["Berlin", "Rome", "Madrid"]
+```
+
+## API Reference
+
+### `get(key: string): Promise<string | undefined>`
+
+Retrieve a cached value by semantic similarity.
+
+### `get(keys: string[]): Promise<(string | undefined)[]>`
+
+Retrieve multiple cached values in parallel.
+
+### `getWithScore(key: string): Promise<CacheWithScoreResult | undefined>`
+
+Retrieve a cached value with its similarity score.
+
+**Returns:** `{ value: string, score: number }` or `undefined`
+
+### `getWithScore(keys: string[]): Promise<(CacheWithScoreResult | undefined)[]>`
+
+Retrieve multiple cached values with scores in parallel.
+
+### `getOrSet(key: string, computeFunction: () => Promise<string> | string): Promise<string>`
+
+Get from cache or compute and store if missing.
+
+### `getOrSet(keys: string[], computeFunctions: (() => Promise<string> | string)[]): Promise<string[]>`
+
+Bulk get-or-compute operation. Only computes values for cache misses.
+
+### `set(key: string, value: string): Promise<void>`
+
+Store a key-value pair in the cache.
+
+### `set(keys: string[], values: string[]): Promise<void>`
+
+Store multiple key-value pairs in a single batch operation.
+
+### `delete(key: string): Promise<number>`
+
+Delete a cached entry by exact key match.
+
+### `bulkDelete(keys: string[]): Promise<number>`
+
+Delete multiple cached entries.
+
+### `flush(): Promise<void>`
+
+Clear all cached entries (respects namespace if configured).
 
 ## Contributing
 
