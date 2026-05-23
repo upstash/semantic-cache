@@ -84,7 +84,7 @@ The `minProximity` parameter ranges from `0` to `1`. It lets you define the mini
 
 ### Namespace Support
 
-You can seperate your data into partitions with namespaces.
+You can separate your data into partitions with namespaces.
 
 ```typescript
 import { SemanticCache } from "@upstash/semantic-cache";
